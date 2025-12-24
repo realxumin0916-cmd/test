@@ -27,6 +27,9 @@ Thumbs.db
 # Data (optional - uncomment if you want to exclude large data files)
 # data/raw/
 
+# Model checkpoints (large files)
+checkpoints/
+
 # Jupyter
 .ipynb_checkpoints/
 
