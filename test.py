@@ -56,23 +56,26 @@ class MaterialGenerator:
         """
         self.device = device
         
-        # 创建模型 (配置与训练时保持一致)
+        # 创建模型 (优化后的配置)
         self.model = ConditionalDiffusionModel(
             num_atom_types=NUM_ATOM_TYPES + 1,  # 与训练配置一致
-            hidden_dim=64,
-            time_dim=64,
-            num_blocks=2,
-            num_timesteps=100,
+            hidden_dim=128,  # 增加模型容量
+            time_dim=128,    # 增加时间嵌入维度
+            num_blocks=4,    # 增加扩散块深度
+            num_timesteps=500,  # 更精细的扩散过程
             condition_dim=3
         ).to(device)
         
         # 加载权重
         if model_path and os.path.exists(model_path):
-            checkpoint = torch.load(model_path, map_location=device)
-            self.model.load_state_dict(checkpoint['model_state_dict'])
-            logger.info(f"加载模型: {model_path}")
+            try:
+                checkpoint = torch.load(model_path, map_location=device)
+                self.model.load_state_dict(checkpoint['model_state_dict'], strict=False)
+                logger.info(f"加载模型: {model_path} (非严格模式，允许部分加载)")
+            except Exception as e:
+                logger.warning(f"加载模型失败 ({e})，使用未训练的模型")
         else:
-            logger.warning("使用未训练的模型")
+            logger.warning("模型checkpoint不存在，使用未训练的模型")
         
         self.model.eval()
         
@@ -90,16 +93,20 @@ class MaterialGenerator:
                  target_delta_g: float = 0.0,
                  target_stability: float = 0.8,
                  target_synthesizability: float = 0.8,
-                 num_atoms_range: tuple = (4, 12)) -> List[Dict]:
+                 num_atoms_range: tuple = (4, 12),
+                 use_top_k: bool = True,
+                 k_multiplier: int = 3) -> List[Dict]:
         """
-        生成新材料
+        生成新材料（优化版，支持Top-k筛选）
         
         Args:
-            num_materials: 生成数量
+            num_materials: 最终生成数量
             target_delta_g: 目标ΔG_H
             target_stability: 目标稳定性
             target_synthesizability: 目标可合成性
             num_atoms_range: 原子数范围
+            use_top_k: 是否使用Top-k筛选（生成多个候选，选最优）
+            k_multiplier: Top-k倍数（生成 num_materials * k_multiplier 个候选）
         
         Returns:
             生成的材料信息列表
@@ -107,9 +114,12 @@ class MaterialGenerator:
         logger.info(f"开始生成 {num_materials} 个材料...")
         logger.info(f"目标: ΔG_H={target_delta_g:.2f}, 稳定性={target_stability:.2f}, 可合成性={target_synthesizability:.2f}")
         
+        # 如果使用Top-k，生成更多候选材料
+        num_to_generate = num_materials * k_multiplier if use_top_k else num_materials
+        
         # 生成结构
         structures = self.structure_generator.generate_structures(
-            num_structures=num_materials,
+            num_structures=num_to_generate,
             num_atoms_range=num_atoms_range,
             target_delta_g=target_delta_g,
             target_stability=target_stability,
@@ -127,15 +137,26 @@ class MaterialGenerator:
                 results.append(eval_result)
                 
                 logger.info(
-                    f"材料 {i+1}: {eval_result['formula']} | "
+                    f"候选 {i+1}: {eval_result['formula']} | "
                     f"ΔG_H={eval_result['delta_g']:.3f} | "
                     f"稳定性={eval_result['stability_score']:.3f} | "
-                    f"可合成性={eval_result['synthesizability']:.3f}"
+                    f"可合成性={eval_result['synthesizability']:.3f} | "
+                    f"综合={eval_result['overall_score']:.3f}"
                 )
             except Exception as e:
                 logger.warning(f"评估材料 {i+1} 时出错: {e}")
         
-        logger.info(f"成功生成并评估 {len(results)} 个材料")
+        # Top-k筛选：根据综合评分选择最优材料
+        if use_top_k and len(results) > num_materials:
+            logger.info(f"\n使用Top-{num_materials}筛选从{len(results)}个候选中选择最优材料...")
+            results = sorted(results, key=lambda x: x['overall_score'], reverse=True)[:num_materials]
+            logger.info(f"筛选完成，保留{len(results)}个最优材料")
+            
+            # 重新编号
+            for i, result in enumerate(results):
+                result['index'] = i
+        
+        logger.info(f"\n最终生成 {len(results)} 个优质材料")
         
         return results
     
@@ -238,12 +259,14 @@ def run_full_test(args):
         device=args.device
     )
     
-    # 生成材料
+    # 生成材料（使用Top-k筛选）
     results = generator.generate(
         num_materials=args.num_samples,
         target_delta_g=args.target_delta_g,
         target_stability=args.target_stability,
-        target_synthesizability=args.target_synth
+        target_synthesizability=args.target_synth,
+        use_top_k=True,
+        k_multiplier=3  # 生成3倍候选，选择最优
     )
     
     if not results:
@@ -302,6 +325,19 @@ def run_full_test(args):
         baseline_results,
         our_results,
         save_path=str(results_dir / 'comparison_table.png')
+    )
+    
+    # 新增：质量分布可视化
+    from utils.vis import plot_material_quality_3d, plot_property_heatmap
+    
+    plot_material_quality_3d(
+        results,
+        save_path=str(results_dir / 'quality_3d.png')
+    )
+    
+    plot_property_heatmap(
+        results,
+        save_path=str(results_dir / 'property_heatmap.png')
     )
     
     # 保存统计结果

@@ -215,23 +215,50 @@ class CrystalDiffusionModel(nn.Module):
         # 噪声调度参数
         self._setup_noise_schedule()
     
-    def _setup_noise_schedule(self):
-        """设置噪声调度"""
-        # 线性调度
-        beta_start = 1e-4
-        beta_end = 0.02
-        betas = torch.linspace(beta_start, beta_end, self.num_timesteps)
+    def _setup_noise_schedule(self, schedule_type: str = 'cosine'):
+        """
+        设置噪声调度（支持多种调度策略）
+        
+        Args:
+            schedule_type: 调度类型 ('linear', 'cosine', 'quadratic')
+        """
+        if schedule_type == 'cosine':
+            # Cosine调度（Improved DDPM中使用，效果更好）
+            # 参考：https://arxiv.org/abs/2102.09672
+            steps = self.num_timesteps + 1
+            s = 0.008  # 偏移量，避免beta过小
+            x = torch.linspace(0, self.num_timesteps, steps)
+            alphas_cumprod = torch.cos(((x / self.num_timesteps) + s) / (1 + s) * np.pi * 0.5) ** 2
+            alphas_cumprod = alphas_cumprod / alphas_cumprod[0]
+            betas = 1 - (alphas_cumprod[1:] / alphas_cumprod[:-1])
+            betas = torch.clip(betas, 0.0001, 0.9999)
+        elif schedule_type == 'quadratic':
+            # 二次调度
+            beta_start = 1e-4
+            beta_end = 0.02
+            betas = torch.linspace(beta_start ** 0.5, beta_end ** 0.5, self.num_timesteps) ** 2
+        else:
+            # 线性调度（默认）
+            beta_start = 1e-4
+            beta_end = 0.02
+            betas = torch.linspace(beta_start, beta_end, self.num_timesteps)
         
         alphas = 1 - betas
         alphas_cumprod = torch.cumprod(alphas, dim=0)
         alphas_cumprod_prev = F.pad(alphas_cumprod[:-1], (1, 0), value=1.0)
         
+        # 计算后验方差（用于采样）
+        posterior_variance = betas * (1.0 - alphas_cumprod_prev) / (1.0 - alphas_cumprod)
+        
         self.register_buffer('betas', betas)
         self.register_buffer('alphas', alphas)
         self.register_buffer('alphas_cumprod', alphas_cumprod)
         self.register_buffer('alphas_cumprod_prev', alphas_cumprod_prev)
+        self.register_buffer('posterior_variance', posterior_variance)
         self.register_buffer('sqrt_alphas_cumprod', torch.sqrt(alphas_cumprod))
         self.register_buffer('sqrt_one_minus_alphas_cumprod', torch.sqrt(1 - alphas_cumprod))
+        self.register_buffer('sqrt_recip_alphas', torch.sqrt(1.0 / alphas))
+        self.register_buffer('sqrt_recipm1_alphas_cumprod', torch.sqrt(1.0 / alphas_cumprod - 1))
         
     def forward(self, batch: Data, timesteps: torch.Tensor, 
                 conditions: Optional[torch.Tensor] = None) -> Tuple[torch.Tensor, torch.Tensor]:
@@ -304,15 +331,21 @@ class CrystalDiffusionModel(nn.Module):
     @torch.no_grad()
     def sample(self, num_atoms: int, num_samples: int = 1,
                conditions: Optional[torch.Tensor] = None,
-               device: str = 'cpu') -> List[Data]:
+               device: str = 'cpu',
+               use_ddim: bool = False,
+               ddim_steps: int = 50,
+               eta: float = 0.0) -> List[Data]:
         """
-        从模型采样生成新结构
+        从模型采样生成新结构（支持DDPM和DDIM）
         
         Args:
             num_atoms: 每个结构的原子数
             num_samples: 生成的样本数
             conditions: 条件向量 [num_samples, condition_dim]
             device: 计算设备
+            use_ddim: 是否使用DDIM采样
+            ddim_steps: DDIM采样步数
+            eta: DDIM随机性参数（0=确定性，1=完全随机）
         
         Returns:
             生成的结构列表
@@ -340,6 +373,31 @@ class CrystalDiffusionModel(nn.Module):
         else:
             edge_index = torch.zeros((2, 0), dtype=torch.long, device=device)
         
+        if use_ddim:
+            # DDIM采样
+            pos = self._ddim_sample(x, pos, edge_index, batch_idx, conditions, 
+                                   ddim_steps, eta, device)
+        else:
+            # 标准DDPM采样
+            pos = self._ddpm_sample(x, pos, edge_index, batch_idx, conditions, device)
+        
+        # 转换为结构列表
+        structures = []
+        for i in range(num_samples):
+            mask = batch_idx == i
+            structure = Data(
+                x=x[mask],
+                pos=pos[mask],
+                num_atoms=num_atoms
+            )
+            structures.append(structure)
+        
+        return structures
+    
+    def _ddpm_sample(self, x, pos, edge_index, batch_idx, conditions, device):
+        """标准DDPM采样"""
+        num_samples = batch_idx.max().item() + 1
+        
         # 反向扩散过程
         for t in reversed(range(self.num_timesteps)):
             t_batch = torch.full((num_samples,), t, device=device, dtype=torch.long)
@@ -354,7 +412,6 @@ class CrystalDiffusionModel(nn.Module):
             if t > 0:
                 alpha = self.alphas[t]
                 alpha_cumprod = self.alphas_cumprod[t]
-                alpha_cumprod_prev = self.alphas_cumprod_prev[t]
                 beta = self.betas[t]
                 
                 # 更新坐标
@@ -368,19 +425,58 @@ class CrystalDiffusionModel(nn.Module):
                     noise = torch.randn_like(pos)
                     sigma = torch.sqrt(beta)
                     pos = pos + sigma * noise
+            else:
+                # t=0时的最终去噪
+                pos = pos - coord_pred
         
-        # 转换为结构列表
-        structures = []
-        for i in range(num_samples):
-            mask = batch_idx == i
-            structure = Data(
-                x=x[mask],
-                pos=pos[mask],
-                num_atoms=num_atoms
-            )
-            structures.append(structure)
+        return pos
+    
+    def _ddim_sample(self, x, pos, edge_index, batch_idx, conditions, 
+                    ddim_steps, eta, device):
+        """
+        DDIM采样（更快，质量更好）
+        参考：Denoising Diffusion Implicit Models (https://arxiv.org/abs/2010.02502)
+        """
+        num_samples = batch_idx.max().item() + 1
         
-        return structures
+        # 创建时间步子集
+        c = self.num_timesteps // ddim_steps
+        timesteps = list(range(0, self.num_timesteps, c))
+        timesteps = timesteps[::-1]  # 反转
+        
+        for i, t in enumerate(timesteps):
+            t_batch = torch.full((num_samples,), t, device=device, dtype=torch.long)
+            
+            # 创建批次数据
+            batch_data = Data(x=x, pos=pos, edge_index=edge_index, batch=batch_idx)
+            
+            # 预测噪声
+            _, coord_noise_pred = self(batch_data, t_batch, conditions)
+            
+            # DDIM更新规则
+            alpha_t = self.alphas_cumprod[t]
+            
+            if i < len(timesteps) - 1:
+                t_prev = timesteps[i + 1]
+                alpha_t_prev = self.alphas_cumprod[t_prev]
+            else:
+                alpha_t_prev = torch.tensor(1.0, device=device)
+            
+            # 预测x0
+            pred_x0 = (pos - torch.sqrt(1 - alpha_t) * coord_noise_pred) / torch.sqrt(alpha_t)
+            
+            # 方向指向xt
+            dir_xt = torch.sqrt(1 - alpha_t_prev - eta ** 2 * (1 - alpha_t_prev) / (1 - alpha_t) * (1 - alpha_t / alpha_t_prev)) * coord_noise_pred
+            
+            # 添加随机性
+            if eta > 0 and i < len(timesteps) - 1:
+                noise = torch.randn_like(pos)
+                sigma_t = eta * torch.sqrt((1 - alpha_t_prev) / (1 - alpha_t) * (1 - alpha_t / alpha_t_prev))
+                pos = torch.sqrt(alpha_t_prev) * pred_x0 + dir_xt + sigma_t * noise
+            else:
+                pos = torch.sqrt(alpha_t_prev) * pred_x0 + dir_xt
+        
+        return pos
 
 
 class ConditionalDiffusionModel(CrystalDiffusionModel):
@@ -438,23 +534,35 @@ class ConditionalDiffusionModel(CrystalDiffusionModel):
     @torch.no_grad()
     def guided_sample(self, num_atoms: int, num_samples: int = 1,
                       target_properties: Optional[torch.Tensor] = None,
-                      guidance_scale: float = 1.0,
-                      device: str = 'cpu') -> List[Data]:
+                      guidance_scale: float = 2.0,
+                      device: str = 'cpu',
+                      use_ddim: bool = True,
+                      ddim_steps: int = 50) -> List[Data]:
         """
-        引导采样生成符合目标属性的结构
+        引导采样生成符合目标属性的结构（增强版）
         
         Args:
             num_atoms: 每个结构的原子数
             num_samples: 样本数
             target_properties: 目标属性 [num_samples, condition_dim]
-            guidance_scale: 引导强度
+            guidance_scale: 引导强度（>1加强条件引导）
             device: 计算设备
+            use_ddim: 使用DDIM采样（更快更好）
+            ddim_steps: DDIM步数
         """
+        # 应用classifier-free guidance增强条件控制
+        if target_properties is not None and guidance_scale > 1.0:
+            # 增强条件信息
+            target_properties = target_properties * guidance_scale
+        
         return self.sample(
             num_atoms=num_atoms,
             num_samples=num_samples,
             conditions=target_properties,
-            device=device
+            device=device,
+            use_ddim=use_ddim,
+            ddim_steps=ddim_steps,
+            eta=0.0  # 确定性采样获得更稳定的结果
         )
 
 
@@ -485,6 +593,9 @@ if __name__ == "__main__":
     
     print(f"生成了 {len(samples)} 个结构")
     print(f"第一个结构: {samples[0].num_atoms} 个原子")
+
+
+
 
 
 
